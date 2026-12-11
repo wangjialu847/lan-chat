@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LAN 聊天</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <div class="brand">LAN Chat</div>
+  <div class="status" id="status">连接中…</div>
+</header>
+
+<aside id="users">
+  <h3>在线 (<span id="user-count">0</span>)</h3>
+  <ul id="user-list"></ul>
+</aside>
+
+<main>
+  <section id="messages"></section>
+  <div id="file-drop">拖文件到窗口即可发送</div>
+  <div class="composer">
+    <input id="nickname" placeholder="昵称（可选）" maxlength="16">
+    <input id="message" placeholder="发消息…" maxlength="4000">
+    <button id="send">发送</button>
+  </div>
+</main>
+
+<template id="msg-tpl">
+  <div class="msg">
+    <div class="meta"></div>
+    <div class="body"></div>
+  </div>
+</template>
+
+<script src="app.js"></script>
+</body>
+</html>
