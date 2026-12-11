@@ -1,160 +1,216 @@
 // ============ 配置 ============
-const WS_SERVER = "wss://lanchat.workers.dev";
-const CHUNK = 64 * 1024;        // 文件分块大小（64KB）
-const MAX_FILE = 20 * 1024 * 1024; // 单文件 20MB 上限
-// ==============================
+const REPO = "wangjialu847/lan-store";   // 私有仓库，存 state.json + 文件
+const POLL_MS = 5000;
+const MAX_FILE = 5 * 1024 * 1024;
+const API = "https://api.github.com";
+// ================================
+
+let state = { messages: [], files: {} };
+let lastSig = "";
+let nickname = localStorage.nick || "";
+const uid = "u" + Math.random().toString(36).slice(2, 8);
 
 const statusEl = document.getElementById("status");
+const tokenInp = document.getElementById("token");
+const tokenStatus = document.getElementById("token-status");
 const userUl = document.getElementById("user-list");
 const userCount = document.getElementById("user-count");
 const msgBox = document.getElementById("messages");
 const msgTpl = document.getElementById("msg-tpl");
-const drop = document.getElementById("file-drop");
 
-let ws, selfId, nickname = "", peers = new Map(), files = new Map();
-let seq = 0;
+// ---------- token 管理 ----------
+if (localStorage.token) {
+  tokenInp.value = localStorage.token;
+  tokenStatus.textContent = "已保存";
+  tokenStatus.className = "ok";
+} else {
+  tokenStatus.textContent = "需填写";
+  tokenStatus.className = "err";
+}
+document.getElementById("save-token").onclick = () => {
+  const t = tokenInp.value.trim();
+  if (!t.startsWith("gh")) { tokenStatus.textContent = "格式不对"; tokenStatus.className = "err"; return; }
+  localStorage.token = t;
+  tokenStatus.textContent = "已保存";
+  tokenStatus.className = "ok";
+  poll(); // 立即拉一次
+};
 
-const uid = () => "u" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-selfId = uid();
-if (localStorage.nick) { nickname = localStorage.nick; }
-
-function setConn(ok, text){
-  statusEl.textContent = text;
-  statusEl.className = "status " + (ok ? "ok" : "err");
+function H(){
+  return {
+    "Authorization": "Bearer " + (localStorage.token || ""),
+    "Accept": "application/vnd.github+json",
+    "Content-Type": "application/json",
+  };
 }
 
-function addMsg({user, ts, text, fileId, chunk, total, fileName, offset}){
-  const node = msgTpl.content.cloneNode(true);
-  const meta = node.querySelector(".meta");
-  const body = node.querySelector(".body");
-  const me = user === nickname;
-  meta.innerHTML = `<span class="${me?"me":""}">${user}</span> · ${new Date(ts).toLocaleTimeString()}`;
+function setConn(ok, text){ statusEl.textContent = text; statusEl.className = "status " + (ok ? "ok" : "err"); }
 
-  if (text) body.textContent = text;
-  else if (fileId){
-    // 文件分块：本地重组
-    if (!files.has(fileId)) files.set(fileId, {name:fileName, chunks:new Array(total), recv:0, done:false});
-    const f = files.get(fileId);
-    f.chunks[offset] = chunk;
-    if (++f.recv === total){
-      f.done = true;
-      const bytes = new Uint8Array(chunk.length * CHUNK);
-      let p = 0;
-      for (const c of f.chunks){ const n = c.length * 2; p = decode(b64toBytes(c), bytes, p); }
-      const blob = new Blob([bytes], {type:"application/octet-stream"});
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url; a.download = f.name; a.textContent = "⬇ " + f.name;
-      const wrap = document.createElement("div");
-      wrap.className = "file"; wrap.appendChild(a);
-      body.appendChild(wrap);
-      setTimeout(()=>URL.revokeObjectURL(url), 60_000);
-    }
+// ---------- GitHub state.json ----------
+async function fetchState(){
+  const r = await fetch(`${API}/repos/${REPO}/contents/state.json`, { headers: H() });
+  if (!r.ok) {
+    if (r.status === 401 || r.status === 403) { setConn(false, "token 无效/无权限"); throw 0; }
+    if (r.status === 404) return null;
+    if (r.status === 403 || r.status === 429) { setConn(false, "限流，稍后重试"); throw 0; }
+    throw new Error("fetch " + r.status);
   }
-  msgBox.appendChild(node);
+  const j = await r.json();
+  return JSON.parse(atob(j.content.replace(/\n/g, "")));
+}
+
+async function commitState(newState){
+  const content = btoa(JSON.stringify(newState));
+  // 先查现有 sha
+  const probe = await fetch(`${API}/repos/${REPO}/contents/state.json`, { headers: H() });
+  const body = { message: "sync", content, branch: "main" };
+  if (probe.ok) body.sha = (await probe.json()).sha;
+  const resp = await fetch(`${API}/repos/${REPO}/contents/state.json`, {
+    method: probe.ok ? "PUT" : "POST",
+    headers: H(),
+    body: JSON.stringify(body),
+  });
+  if (!resp.ok) setConn(false, "commit 失败 " + resp.status);
+}
+
+// ---------- 渲染 ----------
+function renderAll(){
+  msgBox.innerHTML = "";
+  for (const m of state.messages) addMsg(m);
+  renderUsers();
   msgBox.scrollTop = msgBox.scrollHeight;
 }
 
-function b64toBytes(s){
-  const bin = atob(s); const out = new Uint8Array(bin.length);
-  for (let i=0;i<bin.length;i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-function bytesToB64(u8){
-  let s=""; const step=0x8000;
-  for(let i=0;i<u8.length;i+=step) s += String.fromCharCode.apply(null, u8.subarray(i,i+step));
-  return btoa(s);
-}
-function decode(src, dst, off){ let i=0; for(;i<src.length;i++) dst[off+i]=src[i]; return off+src.length; }
+function addMsg(m){
+  const node = msgTpl.content.cloneNode(true);
+  const meta = node.querySelector(".meta");
+  const body = node.querySelector(".body");
+  const me = m.user === nickname || m.user === uid;
+  meta.innerHTML = `<span class="${me?"me":""}">${esc(m.user||"匿名")}</span> · ${new Date(m.ts).toLocaleTimeString()}`;
 
-// ---------- 连接 ----------
-function connect(){
-  setConn(false, "连接中…");
-  ws = new WebSocket(WS_SERVER);
-  ws.onopen = () => {
-    setConn(true, "在线");
-    ws.send(JSON.stringify({t:"join", id:selfId, name:nickname||selfId}));
-  };
-  ws.onclose = () => setConn(false, "已断开，3s 后重连");
-  ws.onerror = () => setConn(false, "连接错误，3s 后重连");
-  ws.onmessage = (e) => {
-    let m; try { m = JSON.parse(e.data); } catch { return; }
-    switch (m.t){
-      case "msg": addMsg({user:m.user, ts:m.ts, text:m.text}); break;
-      case "file": addMsg({user:m.user, ts:m.ts, fileId:m.fileId, chunk:m.chunk, total:m.total, fileName:m.fileName, offset:m.offset}); break;
-      case "join":
-        peers.set(m.id, m.name);
-        renderUsers();
-        addMsg({user:"·", ts:Date.now(), text: `${m.name} 上线了`});
-        break;
-      case "leave":
-        const gone = peers.get(m.id);
-        peers.delete(m.id);
-        renderUsers();
-        addMsg({user:"·", ts:Date.now(), text: `${gone||m.id} 下线了`});
-        break;
-      case "users":
-        peers = new Map(m.list);
-        renderUsers();
-        break;
+  if (m.type === "chat") body.textContent = m.text;
+  else if (m.type === "file"){
+    const f = state.files[m.fileId];
+    if (!f) body.textContent = "[文件]";
+    else {
+      const wrap = document.createElement("div");
+      wrap.className = "file";
+      const a = document.createElement("a");
+      a.href = f.url; a.download = f.name; a.target = "_blank";
+      a.textContent = "⬇ " + f.name + " (" + (f.size/1024).toFixed(0) + "KB)";
+      wrap.appendChild(a);
+      body.appendChild(wrap);
     }
-  };
-  setTimeout(connect, 3000);
+  }
+  msgBox.appendChild(node);
 }
 
 function renderUsers(){
+  const now = Date.now();
+  const active = new Set([nickname || uid]);
+  for (const m of state.messages.slice(-200)){
+    if (now - m.ts < 30000) active.add(m.user || "匿名");
+  }
   userUl.innerHTML = "";
-  const all = [...peers.entries()].map(([id,n]) => [id, n, false]);
-  all.unshift([selfId, nickname || selfId, true]);
-  for (const [id, name, me] of all){
+  for (const n of active){
     const li = document.createElement("li");
-    if (me) li.className = "me";
-    li.textContent = name;
+    if (n === nickname || n === uid) li.className = "me";
+    li.textContent = n;
     userUl.appendChild(li);
   }
-  userCount.textContent = all.length;
+  userCount.textContent = active.size;
 }
 
+function esc(s){ const d = document.createElement("i"); d.textContent = s; return d.innerHTML; }
+
 // ---------- 发送 ----------
-document.getElementById("send").onclick = sendMsg;
-document.getElementById("message").onkeydown = (e) => { if (e.key === "Enter") sendMsg(); };
-document.getElementById("nickname").onchange = (e) => {
+function sendChat(text){
+  state.messages.push({
+    id: "m" + Date.now() + Math.random().toString(36).slice(2,4),
+    type: "chat", user: nickname || uid, ts: Date.now(), text,
+  });
+  state.messages = state.messages.slice(-300);
+  commitState(state);
+  // 本地立即回显
+  addMsg(state.messages[state.messages.length-1]);
+  msgBox.scrollTop = msgBox.scrollHeight;
+}
+
+async function sendFile(file){
+  if (file.size > MAX_FILE) { alert("文件 > " + (MAX_FILE/1024/1024) + "MB"); return; }
+  setConn(false, "上传中…");
+  const b64 = await bufToB64(await file.arrayBuffer());
+  const fileId = "f" + Date.now().toString(36);
+  const path = "uploads/" + fileId + "_" + encodeURIComponent(file.name);
+
+  // 1. 文件 commit 到 repo
+  const up = await fetch(`${API}/repos/${REPO}/contents/${path}`, {
+    method: "POST", headers: H(),
+    body: JSON.stringify({ message: "upload", content: b64, encoding: "base64", branch: "main" }),
+  });
+  if (!up.ok) { setConn(false, "文件上传失败 " + up.status); return; }
+
+  // 2. 记到 state
+  state.files[fileId] = {
+    name: file.name, size: file.size,
+    url: `https://api.github.com/repos/${REPO}/contents/${path}?ref=main`,
+    ts: Date.now(),
+  };
+  state.messages.push({ id:"m"+Date.now(), type:"file", user: nickname || uid, ts: Date.now(), fileId });
+  state.messages = state.messages.slice(-300);
+  await commitState(state);
+  setConn(true, "在线");
+  addMsg(state.messages[state.messages.length-1]);
+  msgBox.scrollTop = msgBox.scrollHeight;
+}
+
+async function bufToB64(buf){
+  const u8 = new Uint8Array(buf);
+  let s = ""; const step = 0x8000;
+  for (let i=0; i<u8.length; i+=step) s += String.fromCharCode.apply(null, u8.subarray(i, i+step));
+  return btoa(s);
+}
+
+// ---------- 轮询 ----------
+async function poll(){
+  if (!localStorage.token) { setConn(false, "填 token"); return; }
+  try {
+    const data = await fetchState();
+    if (data){
+      const sig = JSON.stringify(data);
+      if (sig !== lastSig){
+        state = data;
+        lastSig = sig;
+        renderAll();
+      }
+      setConn(true, "在线");
+    }
+  } catch(e){ /* 限流时静默 */ }
+  setTimeout(poll, POLL_MS);
+}
+
+// ---------- UI ----------
+document.getElementById("send").onclick = send;
+document.getElementById("message").onkeydown = e => { if (e.key === "Enter") send(); };
+function send(){
+  const inp = document.getElementById("message");
+  const text = inp.value.trim();
+  if (!text) return;
+  sendChat(text);
+  inp.value = "";
+}
+document.getElementById("nickname").onchange = e => {
   nickname = e.target.value.trim();
   localStorage.nick = nickname;
-  if (ws && ws.readyState === 1) ws.send(JSON.stringify({t:"join", id:selfId, name:nickname||selfId}));
 };
 document.getElementById("nickname").value = nickname;
 
-function sendMsg(){
-  const inp = document.getElementById("message");
-  const text = inp.value.trim();
-  if (!text || ws.readyState !== 1) return;
-  ws.send(JSON.stringify({t:"msg", user:nickname||selfId, ts:Date.now(), text}));
-  inp.value = "";
-}
-
-// ---------- 文件发送（拖拽） ----------
+const drop = document.getElementById("file-drop");
 window.addEventListener("dragover", e => { e.preventDefault(); drop.classList.add("show"); });
 window.addEventListener("dragleave", e => { if (e.target === document.body) drop.classList.remove("show"); });
 window.addEventListener("drop", e => {
   e.preventDefault(); drop.classList.remove("show");
   for (const f of e.dataTransfer.files) sendFile(f);
 });
-document.getElementById("file-drop").onclick = (e) => e.target.id === "file-drop" ? drop.classList.remove("show") : null;
 
-async function sendFile(file){
-  if (file.size > MAX_FILE) { alert("文件超过 " + (MAX_FILE/1024/1024) + "MB，不支持"); return; }
-  const buf = await file.arrayBuffer();
-  const u8 = new Uint8Array(buf);
-  const total = Math.ceil(u8.length / CHUNK);
-  const fileId = "f" + Date.now().toString(36);
-  for (let i = 0; i < total; i++){
-    const piece = u8.subarray(i*CHUNK, Math.min((i+1)*CHUNK, u8.length));
-    const m = {t:"file", user:nickname||selfId, ts:Date.now(), fileId, chunk:bytesToB64(piece), total, fileName:file.name, offset:i};
-    ws.send(JSON.stringify(m));
-    await new Promise(r => setTimeout(r, 30));
-  }
-  addMsg({user:nickname||selfId, ts:Date.now(), fileId, chunk:bytesToB64(u8.subarray(0,1)), total, fileName:file.name, offset:0});
-}
-
-connect();
+poll();
